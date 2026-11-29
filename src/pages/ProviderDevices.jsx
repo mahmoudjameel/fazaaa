@@ -7,7 +7,8 @@ import {
   AlertTriangle, ChevronDown, Loader2, LogOut, RefreshCw, Search, Smartphone, Users,
 } from 'lucide-react';
 import { db } from '../services/firebase';
-import { revokeProviderDevices } from '../services/adminService';
+import { revokeProviderDevices, sendAdminPushToProviders } from '../services/adminService';
+import { isDeviceConnected, summarizeDeviceSessions } from '../utils/providerDeviceSessions';
 
 /**
  * كم جهازاً داخل بكل حساب مزود — لكشف الحساب الذي يستخدمه أكثر من شخص.
@@ -16,8 +17,15 @@ import { revokeProviderDevices } from '../services/adminService';
  *  - providers/{id}/loginSessions: كل دخول برمز التحقق (كل النسخ) → أجهزة دخلت خلال 60 يوماً
  */
 const DAY = 86400000;
-const CONNECTED_WINDOW = DAY;
 const LOGIN_WINDOW = 60 * DAY;
+const BULK_REVOKE_CONCURRENCY = 4;
+// الإشعار ترسله Cloud Function بعد إنشاء مستنده، والإخراج يمسح رمز الإشعارات: يُمهل قبل البدء
+const NOTICE_LEAD_MS = 20000;
+const BULK_FILTERS = ['multiNow', 'unkicked'];
+const DEFAULT_NOTICE = {
+  title: 'سجّل الدخول من جديد',
+  message: 'حسابك كان مفتوحاً على أكثر من جهاز، فتم تسجيل الخروج من كل الأجهزة. افتح التطبيق وسجّل الدخول من جوالك لتستمر في استقبال الطلبات.',
+};
 
 const toMs = (v) => {
   if (!v) return 0;
@@ -32,6 +40,7 @@ const deviceLabel = (d) => [d.brand, d.model].filter(Boolean).join(' ') || d.dev
 
 const FILTERS = [
   { key: 'multiNow', label: 'أكثر من جهاز متصل الآن' },
+  { key: 'unkicked', label: 'دخل من أكثر من جهاز ولم يُخرج أحدها' },
   { key: 'multi60', label: 'أكثر من جهاز خلال 60 يوماً' },
   { key: 'mismatch', label: 'جهاز الإشعارات غير جهاز الدخول' },
   { key: 'all', label: 'الكل' },
@@ -45,6 +54,7 @@ export default function ProviderDevices() {
   const [search, setSearch] = useState('');
   const [open, setOpen] = useState(null);
   const [revoking, setRevoking] = useState(null);
+  const [bulk, setBulk] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -64,11 +74,16 @@ export default function ProviderDevices() {
         devicesBy.get(providerId).push({ ...d.data(), lastSeenMs: toMs(d.data().lastSeenAt) });
       });
       const loginsBy = new Map();
+      // بلا حد زمني: جهاز دخل قبل أكثر من 60 يوماً ولم يُخرجه أحد ما زال داخلاً
+      const allLoginsBy = new Map();
       loginsSnap.forEach((d) => {
         const providerId = d.ref.parent.parent?.id;
         const data = d.data();
         const at = toMs(data.loggedInAt);
-        if (!providerId || now - at > LOGIN_WINDOW) return;
+        if (!providerId) return;
+        if (!allLoginsBy.has(providerId)) allLoginsBy.set(providerId, []);
+        allLoginsBy.get(providerId).push({ deviceId: data.deviceInfo?.deviceId || null, at });
+        if (now - at > LOGIN_WINDOW) return;
         if (!loginsBy.has(providerId)) loginsBy.set(providerId, []);
         loginsBy.get(providerId).push({
           deviceId: data.deviceInfo?.deviceId || null,
@@ -87,7 +102,14 @@ export default function ProviderDevices() {
         const status = p.approvalStatus || p.status;
         if (!['approved', 'suspended'].includes(status)) return;
         const devices = (devicesBy.get(d.id) || []).sort((a, b) => b.lastSeenMs - a.lastSeenMs);
-        const connected = devices.filter((x) => now - x.lastSeenMs <= CONNECTED_WINDOW);
+        const devicesRevokedAtMs = toMs(p.devicesRevokedAt);
+        const sessions = summarizeDeviceSessions({
+          devices,
+          logins: allLoginsBy.get(d.id) || [],
+          phone: p.phone,
+          devicesRevokedAtMs,
+          nowMs: now,
+        });
         const logins = (loginsBy.get(d.id) || []).sort((a, b) => b.at - a.at);
         const loginDevices = new Set(logins.map((x) => x.deviceId).filter(Boolean));
         const lastLoginPlatform = logins[0]?.platform || null;
@@ -99,7 +121,13 @@ export default function ProviderDevices() {
           city: p.city || '',
           status,
           devices,
-          connectedCount: connected.length,
+          connectedCount: sessions.connectedCount,
+          unkickedDeviceCount: sessions.unkickedDeviceCount,
+          hasUnkickedDevices: sessions.hasUnkickedDevices,
+          needsRevoke: sessions.needsRevoke,
+          devicesRevokedAtMs,
+          // في طلب جارٍ: الإخراج يمسح رمز إشعاراته ويوقف موقعه، فيُسحب منه الطلب وهو في الطريق
+          isOnJob: p.isBusy === true,
           logins,
           loginDeviceCount: loginDevices.size,
           mismatch: Boolean(lastLoginPlatform && p.pushPlatform && lastLoginPlatform !== p.pushPlatform),
@@ -121,6 +149,7 @@ export default function ProviderDevices() {
 
   const counts = useMemo(() => ({
     multiNow: rows.filter((r) => r.connectedCount > 1).length,
+    unkicked: rows.filter((r) => r.hasUnkickedDevices).length,
     multi60: rows.filter((r) => r.loginDeviceCount > 1).length,
     mismatch: rows.filter((r) => r.mismatch).length,
     all: rows.length,
@@ -132,6 +161,7 @@ export default function ProviderDevices() {
     const digits = term.replace(/\D/g, '');
     return rows.filter((r) => {
       if (filter === 'multiNow' && r.connectedCount < 2) return false;
+      if (filter === 'unkicked' && !r.hasUnkickedDevices) return false;
       if (filter === 'multi60' && r.loginDeviceCount < 2) return false;
       if (filter === 'mismatch' && !r.mismatch) return false;
       if (!term) return true;
@@ -141,7 +171,8 @@ export default function ProviderDevices() {
   }, [rows, filter, search]);
 
   const revoke = async (row) => {
-    if (!window.confirm(`إخراج كل الأجهزة من حساب ${row.name} (${row.number})؟`)) return;
+    const jobWarning = row.isOnJob ? '\n\nتنبيه: المزود في طلب جارٍ الآن، والإخراج يوقف موقعه وإشعاراته فقد يُسحب منه الطلب.' : '';
+    if (!window.confirm(`إخراج كل الأجهزة من حساب ${row.name} (${row.number})؟${jobWarning}`)) return;
     setRevoking(row.id);
     try {
       await revokeProviderDevices(row.id);
@@ -151,6 +182,54 @@ export default function ProviderDevices() {
     } finally {
       setRevoking(null);
     }
+  };
+
+  // الإخراج الجماعي يطال ما يعرضه الفلتر والبحث الآن فقط، فيرى الأدمن من سيخرج قبل التأكيد
+  const { bulkTargets, skippedOnJob } = useMemo(() => {
+    const candidates = BULK_FILTERS.includes(filter) ? shown.filter((r) => r.needsRevoke) : [];
+    return {
+      bulkTargets: candidates.filter((r) => !r.isOnJob),
+      skippedOnJob: candidates.filter((r) => r.isOnJob),
+    };
+  }, [filter, shown]);
+
+  const runBulkRevoke = async () => {
+    const targets = bulkTargets;
+    const { sendNotice, title, message } = bulk;
+    if (targets.length === 0) return;
+    if (sendNotice) {
+      setBulk((b) => ({ ...b, phase: 'notifying', error: '' }));
+      try {
+        await sendAdminPushToProviders({
+          title,
+          message,
+          providerIds: targets.map((r) => r.id),
+          source: 'provider_devices_bulk_revoke',
+        });
+        await new Promise((resolve) => { setTimeout(resolve, NOTICE_LEAD_MS); });
+      } catch (e) {
+        setBulk((b) => ({ ...b, phase: 'confirm', error: `تعذر إرسال الإشعار ولم يُخرج أحد: ${e?.message || e}` }));
+        return;
+      }
+    }
+    setBulk((b) => ({ ...b, phase: 'revoking', total: targets.length, done: 0, failed: [] }));
+    const queue = [...targets];
+    const failed = [];
+    let done = 0;
+    await Promise.all(Array.from({ length: BULK_REVOKE_CONCURRENCY }, async () => {
+      while (queue.length > 0) {
+        const row = queue.shift();
+        try {
+          await revokeProviderDevices(row.id);
+        } catch (e) {
+          failed.push({ id: row.id, name: row.name, number: row.number, reason: e?.message || 'تعذر الإخراج' });
+        }
+        done += 1;
+        setBulk((b) => ({ ...b, done, failed: [...failed] }));
+      }
+    }));
+    setBulk((b) => ({ ...b, phase: 'done' }));
+    await load();
   };
 
   return (
@@ -188,6 +267,16 @@ export default function ProviderDevices() {
             {f.label} <span className="opacity-70">({counts[f.key]})</span>
           </button>
         ))}
+        {bulkTargets.length > 0 && !bulk && (
+          <button
+            type="button"
+            onClick={() => setBulk({ phase: 'confirm', sendNotice: true, ...DEFAULT_NOTICE, error: '' })}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-700 text-white text-sm font-bold hover:bg-slate-800"
+          >
+            <LogOut className="w-4 h-4" />
+            إخراج كل المعروض ({bulkTargets.length})
+          </button>
+        )}
         <div className="relative mr-auto">
           <Search className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
           <input
@@ -198,6 +287,101 @@ export default function ProviderDevices() {
           />
         </div>
       </div>
+
+      {bulk && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3 text-sm text-amber-900">
+          {bulk.phase === 'confirm' && (
+            <>
+              <p className="font-bold text-base">إخراج كل الأجهزة من {bulkTargets.length} حساباً</p>
+              <p>
+                كل مزود منهم يتوقف عن استقبال الطلبات حتى يسجّل الدخول من جديد برمز التحقق.
+                الأجهزة على نسخ قديمة تخرج خلال ساعة كحد أقصى.
+              </p>
+              {skippedOnJob.length > 0 && (
+                <p className="font-semibold">
+                  استُثني {skippedOnJob.length} مزود في طلب جارٍ ({skippedOnJob.map((r) => r.number).join('، ')}) —
+                  أخرجهم من زر الصف بعد انتهاء طلبهم.
+                </p>
+              )}
+              <label className="flex items-center gap-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={bulk.sendNotice}
+                  onChange={(e) => setBulk((b) => ({ ...b, sendNotice: e.target.checked }))}
+                />
+                إرسال إشعار لهم قبل الإخراج
+              </label>
+              {bulk.sendNotice && (
+                <div className="space-y-2">
+                  <input
+                    value={bulk.title}
+                    onChange={(e) => setBulk((b) => ({ ...b, title: e.target.value }))}
+                    placeholder="عنوان الإشعار"
+                    className="w-full px-3 py-2 rounded-xl border border-amber-200 bg-white text-gray-900"
+                  />
+                  <textarea
+                    value={bulk.message}
+                    onChange={(e) => setBulk((b) => ({ ...b, message: e.target.value }))}
+                    rows={3}
+                    placeholder="نص الإشعار"
+                    className="w-full px-3 py-2 rounded-xl border border-amber-200 bg-white text-gray-900"
+                  />
+                </div>
+              )}
+              {bulk.error && <p className="text-red-700 font-semibold">{bulk.error}</p>}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={runBulkRevoke}
+                  disabled={bulkTargets.length === 0 || (bulk.sendNotice && (!bulk.title.trim() || !bulk.message.trim()))}
+                  className="px-4 py-2 rounded-xl bg-slate-700 text-white font-bold hover:bg-slate-800 disabled:opacity-50"
+                >
+                  تنفيذ الإخراج
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBulk(null)}
+                  className="px-4 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 font-semibold"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </>
+          )}
+          {bulk.phase === 'notifying' && (
+            <p className="flex items-center gap-2 font-semibold">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              جارٍ إرسال الإشعار، ويبدأ الإخراج بعد 20 ثانية. لا تغلق الصفحة.
+            </p>
+          )}
+          {bulk.phase === 'revoking' && (
+            <p className="flex items-center gap-2 font-semibold">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              جارٍ الإخراج: {bulk.done} من {bulk.total}. لا تغلق الصفحة.
+            </p>
+          )}
+          {bulk.phase === 'done' && (
+            <>
+              <p className="font-bold">
+                تم إخراج {bulk.total - bulk.failed.length} حساباً
+                {bulk.failed.length > 0 ? `، وتعذر ${bulk.failed.length}` : ''}.
+              </p>
+              {bulk.failed.length > 0 && (
+                <ul className="list-disc pr-5 space-y-0.5 text-red-700">
+                  {bulk.failed.map((f) => <li key={f.id}>{f.name} ({f.number}): {f.reason}</li>)}
+                </ul>
+              )}
+              <button
+                type="button"
+                onClick={() => setBulk(null)}
+                className="px-4 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 font-semibold"
+              >
+                إغلاق
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {error && <p className="text-sm text-red-600">{error}</p>}
 
@@ -246,6 +430,11 @@ export default function ProviderDevices() {
                         </span>
                       </td>
                       <td className="px-4 py-3 text-xs text-gray-600">
+                        {r.hasUnkickedDevices && (
+                          <span className="block text-red-700 font-semibold">
+                            دخل من {r.unkickedDeviceCount} أجهزة ولم يُخرج أي منها
+                          </span>
+                        )}
                         {r.mismatch && (
                           <span className="inline-flex items-center gap-1 text-amber-700">
                             <AlertTriangle className="w-3.5 h-3.5" />
@@ -278,7 +467,7 @@ export default function ProviderDevices() {
                                 <ul className="space-y-1">
                                   {r.devices.map((dv) => (
                                     <li key={dv.deviceId} className="flex flex-wrap gap-x-2">
-                                      <span className={`font-bold ${Date.now() - dv.lastSeenMs <= CONNECTED_WINDOW ? 'text-emerald-700' : 'text-gray-500'}`}>{deviceLabel(dv)}</span>
+                                      <span className={`font-bold ${isDeviceConnected(dv, r.devicesRevokedAtMs, Date.now()) ? 'text-emerald-700' : 'text-gray-500'}`}>{deviceLabel(dv)}</span>
                                       <span className="text-gray-500">{dv.platform} {dv.osVersion} · نسخة {dv.appVersion || '—'}</span>
                                       <span className="text-gray-400">آخر ظهور {fmt(dv.lastSeenMs)}</span>
                                     </li>

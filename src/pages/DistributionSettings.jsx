@@ -32,11 +32,37 @@ const isValidLastResortValue = (key, value) => {
   return Number.isFinite(n) && n >= min && n <= max;
 };
 
+// متابعة ما بعد القبول — نفس الافتراضي والحدود في functions/lib/tripWatchdog.js (TRIP_WATCH_DEFAULTS/LIMITS)
+const DEFAULT_TRIP_WATCH = {
+  firstCheckMinutes: 5, responseMinutes: 2, graceMinutes: 3, locationStaleMinutes: 6, locationLossTimeoutMinutes: 5,
+};
+const TRIP_WATCH_LIMITS = {
+  firstCheckMinutes: [2, 20],
+  responseMinutes: [1, 10],
+  graceMinutes: [1, 15],
+  locationStaleMinutes: [4, 20],
+  locationLossTimeoutMinutes: [2, 20],
+};
+const TRIP_WATCH_FIELDS = [
+  { key: 'firstCheckMinutes', label: 'فحص التقدم بعد القبول' },
+  { key: 'responseMinutes', label: 'مهلة رد المزود على «بدأت التوجه؟»' },
+  { key: 'graceMinutes', label: 'مهلة التقدم بعد «نعم»' },
+  { key: 'locationStaleMinutes', label: 'يُعد الموقع منقطعاً بعد' },
+  { key: 'locationLossTimeoutMinutes', label: 'مهلة عودة الموقع قبل السحب' },
+];
+const isValidTripWatchValue = (key, value) => {
+  if (value === '' || value == null) return false;
+  const n = Number(value);
+  const [min, max] = TRIP_WATCH_LIMITS[key];
+  return Number.isFinite(n) && n >= min && n <= max;
+};
+
 export const DistributionSettings = () => {
   const [stages, setStages] = useState(DEFAULT_STAGES);
   const [vipEnabled, setVipEnabled] = useState(false);
   const [rejectBlockMinutes, setRejectBlockMinutes] = useState(60);
   const [movementWatchdogEnabled, setMovementWatchdogEnabled] = useState(false);
+  const [tripWatch, setTripWatch] = useState({ ...DEFAULT_TRIP_WATCH });
   const [lastResort, setLastResort] = useState({ ...DEFAULT_LAST_RESORT });
   const [customerMapRefreshSeconds, setCustomerMapRefreshSeconds] = useState(60);
   const [pricing, setPricing] = useState({ ...DEFAULT_PRICING });
@@ -66,6 +92,12 @@ export const DistributionSettings = () => {
         }
         if (typeof d.vipEnabled === 'boolean') setVipEnabled(d.vipEnabled);
         setMovementWatchdogEnabled(d.movementWatchdogEnabled === true);
+        setTripWatch({
+          ...Object.fromEntries(TRIP_WATCH_FIELDS.map(({ key }) => [
+            key, isValidTripWatchValue(key, d.tripWatch?.[key]) ? Number(d.tripWatch[key]) : DEFAULT_TRIP_WATCH[key],
+          ])),
+          withdrawOnLocationLoss: d.tripWatch?.withdrawOnLocationLoss !== false,
+        });
         const lr = d.lastResortWave || {};
         setLastResort({
           enabled: typeof lr.enabled === 'boolean' ? lr.enabled : DEFAULT_LAST_RESORT.enabled,
@@ -169,6 +201,13 @@ export const DistributionSettings = () => {
   const handleSave = async () => {
     const validationError = validateStages();
     if (validationError) { setError(validationError); return; }
+    // قيمة خارج الحدود كانت تُحفظ افتراضيةً بصمت والأدمن يظن أنها حُفظت كما كتبها
+    const invalidTripWatch = TRIP_WATCH_FIELDS.find(({ key }) => !isValidTripWatchValue(key, tripWatch[key]));
+    if (invalidTripWatch) {
+      const [min, max] = TRIP_WATCH_LIMITS[invalidTripWatch.key];
+      setError(`«${invalidTripWatch.label}» يجب أن يكون بين ${min} و${max} دقيقة`);
+      return;
+    }
     setError('');
     setSaving(true);
     try {
@@ -178,6 +217,12 @@ export const DistributionSettings = () => {
         vipEnabled,
         rejectBlockMinutes: Number(rejectBlockMinutes) || 0,
         movementWatchdogEnabled,
+        tripWatch: {
+          ...Object.fromEntries(TRIP_WATCH_FIELDS.map(({ key }) => [
+            key, isValidTripWatchValue(key, tripWatch[key]) ? Number(tripWatch[key]) : DEFAULT_TRIP_WATCH[key],
+          ])),
+          withdrawOnLocationLoss: tripWatch.withdrawOnLocationLoss !== false,
+        },
         lastResortWave: {
           enabled: lastResort.enabled,
           ...Object.fromEntries(Object.keys(LAST_RESORT_LIMITS).map((key) => [
@@ -507,15 +552,53 @@ export const DistributionSettings = () => {
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-gray-100 p-5 flex items-center justify-between gap-4">
-          <div>
-            <h3 className="font-bold text-gray-800">مراقبة تحرك المزود بعد القبول</h3>
-            <p className="text-xs text-gray-500 mt-1 leading-relaxed max-w-xl">
-              بعد 4 دقائق بلا حركة يسأل المزود، وإذا اختار «أحتاج وقتاً» أو تجاهل يُسحب الطلب ويبدأ بحث جديد.
-              <strong> لا تفعّلها قبل وصول تحديث تطبيقي العميل والمزود لأغلب المستخدمين.</strong>
-            </p>
+        <div className="bg-white rounded-2xl border border-gray-100 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h3 className="font-bold text-gray-800">متابعة تقدم المزود بعد القبول</h3>
+              <p className="text-xs text-gray-500 mt-1 leading-relaxed max-w-xl">
+                يقيس اقتراب المزود من العميل (المسافة المستقيمة ثم مسافة الطريق من Google، مع هامش دقة الموقع)، لا مجرد حركة GPS.
+                بلا تقدم يُسأل «بدأت التوجه؟»: «لا» أو بلا رد = سحب الطلب وبحث عن بديل؛ «نعم» = مهلة ثم سحب إن لم يتقدم.
+                انقطاع موقعه = تنبيه ثم سحب بسبب «تعذر التحقق من الموقع». العميل يُبلَّغ، والمزود الأول يُفصل قبل إسناد الطلب لغيره.
+                لا يُسأل القريب من العميل، ولا يُسحب طلب بعد 30 دقيقة من القبول.
+              </p>
+            </div>
+            <input type="checkbox" checked={movementWatchdogEnabled} onChange={(e) => setMovementWatchdogEnabled(e.target.checked)} aria-label="تفعيل متابعة تقدم المزود" className="w-5 h-5 flex-shrink-0" />
           </div>
-          <input type="checkbox" checked={movementWatchdogEnabled} onChange={(e) => setMovementWatchdogEnabled(e.target.checked)} aria-label="تفعيل مراقبة تحرك المزود" className="w-5 h-5 flex-shrink-0" />
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {TRIP_WATCH_FIELDS.map(({ key, label }) => {
+              const [min, max] = TRIP_WATCH_LIMITS[key];
+              const invalid = !isValidTripWatchValue(key, tripWatch[key]);
+              return (
+                <label key={key} className="block text-xs font-semibold text-gray-600">
+                  {label}
+                  <div className="flex items-center gap-2 mt-1">
+                    <input
+                      type="number"
+                      min={min}
+                      max={max}
+                      value={tripWatch[key]}
+                      onChange={(e) => setTripWatch((prev) => ({ ...prev, [key]: e.target.value }))}
+                      className={`w-20 px-2 py-1.5 rounded-lg border text-sm text-gray-900 ${invalid ? 'border-red-400' : 'border-gray-200'}`}
+                    />
+                    <span className="text-gray-400 font-normal">دقيقة ({min}–{max})</span>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+          <label className="flex items-start gap-2 text-xs text-gray-600">
+            <input
+              type="checkbox"
+              checked={tripWatch.withdrawOnLocationLoss !== false}
+              onChange={(e) => setTripWatch((prev) => ({ ...prev, withdrawOnLocationLoss: e.target.checked }))}
+              className="mt-0.5"
+            />
+            <span>
+              <strong className="text-gray-800">سحب الطلب عند انقطاع الموقع</strong> (بدونه: تنبيه المزود فقط).
+              أندرويد يوقف إرسال الموقع في الخلفية، وفي آخر 14 يوماً وصل العميلَ أغلبُ من كان سيُسحب منه الطلب بهذا السبب.
+            </span>
+          </label>
         </div>
 
         <p className="text-xs text-gray-400 mt-3">
