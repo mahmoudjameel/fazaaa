@@ -46,6 +46,7 @@ import {
   getProvidersBySearch,
   findAccountIdsByNumber,
   createManualOrder,
+  createAdminAssignedOrder,
   updateOrderDetails,
   updateRequestRating,
   cancelOrderByAdmin,
@@ -332,6 +333,11 @@ export const Orders = () => {
   });
   const [showMapPicker, setShowMapPicker] = useState(false);
   const customerSearchTimerRef = useRef(null);
+  const [providerSearchTerm, setProviderSearchTerm] = useState('');
+  const [providerSearchResults, setProviderSearchResults] = useState([]);
+  const [isSearchingProviderForOrder, setIsSearchingProviderForOrder] = useState(false);
+  const [selectedProviderForOrder, setSelectedProviderForOrder] = useState(null);
+  const providerSearchTimerRef = useRef(null);
 
   // Edit Order State
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -1191,6 +1197,28 @@ export const Orders = () => {
     }, 400);
   };
 
+  const handleProviderSearchForOrder = (term) => {
+    setProviderSearchTerm(term);
+    if (providerSearchTimerRef.current) clearTimeout(providerSearchTimerRef.current);
+    if (term.trim().length < 2) {
+      setProviderSearchResults([]);
+      setIsSearchingProviderForOrder(false);
+      return;
+    }
+    setIsSearchingProviderForOrder(true);
+    providerSearchTimerRef.current = setTimeout(async () => {
+      try {
+        const result = await getProvidersBySearch(term);
+        if (result.success) setProviderSearchResults(result.providers);
+      } catch (error) {
+        console.error('Provider search error:', error);
+        setProviderSearchResults([]);
+      } finally {
+        setIsSearchingProviderForOrder(false);
+      }
+    }, 400);
+  };
+
   const handleCreateManualOrder = async (e) => {
     e.preventDefault();
     if (!selectedCustomerForOrder) {
@@ -1242,13 +1270,23 @@ export const Orders = () => {
         source: 'admin_manual',
       };
 
-      const result = await createManualOrder(orderPayload);
+      if (selectedProviderForOrder && (selectedProviderForOrder.isBusy || selectedProviderForOrder.activeRequestId)) {
+        if (!window.confirm('هذا المزود مشغول بطلب جارٍ. إسناد طلب آخر له؟')) return;
+      }
+      const result = selectedProviderForOrder
+        ? await createAdminAssignedOrder(orderPayload, selectedProviderForOrder)
+        : await createManualOrder(orderPayload);
       if (result.success) {
-        alert('تم إنشاء الطلب بنجاح');
+        alert(selectedProviderForOrder
+          ? `تم إنشاء الطلب وإسناده إلى ${result.providerName || 'المزود'}`
+          : 'تم إنشاء الطلب بنجاح وبدأ البحث عن مزود');
         setIsManualModalOpen(false);
         setNewOrderData({ serviceId: '', serviceName: '', serviceCategory: '', price: '', location: '', coordinates: null, cityId: '', notes: '' });
         setSelectedCustomerForOrder(null);
         setCustomerSearchTerm('');
+        setSelectedProviderForOrder(null);
+        setProviderSearchTerm('');
+        setProviderSearchResults([]);
       }
     } catch (error) {
       alert('حدث خطأ أثناء إنشاء الطلب: ' + error.message);
@@ -4324,6 +4362,105 @@ export const Orders = () => {
                           setCustomerSearchTerm('');
                         }}
                         className="text-teal-600 hover:text-teal-800"
+                      >
+                        <Trash2 size={18} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Provider (optional direct assignment) */}
+                <div className="space-y-2">
+                  <label className="block text-sm font-semibold text-gray-700">
+                    إسناد لمزود محدد <span className="text-xs font-normal text-gray-400">(اختياري — بدونه يبدأ البحث التلقائي)</span>
+                  </label>
+                  <div className="relative">
+                    <Search className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} />
+                    <input
+                      type="text"
+                      placeholder="ابحث عن المزود بالاسم أو الجوال أو الرقم المرجعي P…"
+                      value={providerSearchTerm}
+                      onChange={(e) => handleProviderSearchForOrder(e.target.value)}
+                      className="w-full pr-10 pl-10 py-3 border-2 border-gray-200 rounded-xl focus:border-indigo-400 outline-none transition-all text-sm"
+                      dir="rtl"
+                    />
+                    {isSearchingProviderForOrder ? (
+                      <div className="absolute left-3 top-1/2 -translate-y-1/2">
+                        <RefreshCw size={16} className="animate-spin text-indigo-500" />
+                      </div>
+                    ) : providerSearchTerm.trim().length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => { setProviderSearchTerm(''); setProviderSearchResults([]); }}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                      >
+                        <X size={15} />
+                      </button>
+                    )}
+                  </div>
+
+                  {!selectedProviderForOrder && providerSearchTerm.trim().length >= 2 && !isSearchingProviderForOrder && (
+                    <div className="border border-gray-200 rounded-xl overflow-hidden shadow-sm">
+                      {providerSearchResults.length === 0 ? (
+                        <div className="p-4 text-center">
+                          <p className="text-sm font-semibold text-gray-600">لا يوجد مزود مطابق</p>
+                        </div>
+                      ) : (
+                        <div className="max-h-52 overflow-y-auto divide-y divide-gray-100">
+                          {providerSearchResults.map((prov) => {
+                            const pName = [prov.firstName, prov.lastName].filter(Boolean).join(' ') || prov.name || 'مزود';
+                            const approval = prov.approvalStatus || prov.status;
+                            const isApproved = approval === 'approved';
+                            const busy = !!(prov.isBusy || prov.activeRequestId);
+                            return (
+                              <button
+                                key={prov.id}
+                                type="button"
+                                disabled={!isApproved}
+                                onClick={() => {
+                                  setSelectedProviderForOrder({ ...prov, name: pName });
+                                  setProviderSearchTerm(pName);
+                                  setProviderSearchResults([]);
+                                }}
+                                className={`w-full text-right px-4 py-3 flex items-center gap-3 transition-colors ${isApproved ? 'hover:bg-indigo-50 cursor-pointer' : 'opacity-50 cursor-not-allowed'}`}
+                              >
+                                <div className="w-9 h-9 rounded-full bg-indigo-100 flex items-center justify-center flex-shrink-0">
+                                  <span className="text-xs font-black text-indigo-700">{pName.trim().split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase() || '—'}</span>
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-bold text-gray-800 text-sm truncate">{pName}</p>
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5 text-xs text-gray-500">
+                                    {prov.phone && <span className="flex items-center gap-1"><Phone size={10} className="text-gray-400" />{prov.phone}</span>}
+                                    {prov.providerNumber && <span className="text-gray-400">{prov.providerNumber}</span>}
+                                    {prov.city && <span className="text-gray-400">{prov.city}</span>}
+                                    {!isApproved && <span className="text-red-500 font-semibold">غير معتمد</span>}
+                                    {isApproved && busy && <span className="text-amber-600 font-semibold">مشغول بطلب</span>}
+                                  </div>
+                                </div>
+                                <UserPlus size={15} className="text-indigo-500 flex-shrink-0" />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {selectedProviderForOrder && (
+                    <div className="mt-2 p-3 bg-indigo-50 border border-indigo-100 rounded-xl flex items-center justify-between">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 bg-indigo-500 rounded-full flex items-center justify-center text-white">
+                          <UserPlus size={20} />
+                        </div>
+                        <div>
+                          <p className="font-bold text-indigo-900">{selectedProviderForOrder.name}</p>
+                          <p className="text-xs text-indigo-700">{selectedProviderForOrder.phone} — سيُنشأ الطلب مقبولاً لهذا المزود مباشرة</p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => { setSelectedProviderForOrder(null); setProviderSearchTerm(''); }}
+                        className="text-indigo-600 hover:text-indigo-800"
                       >
                         <Trash2 size={18} />
                       </button>

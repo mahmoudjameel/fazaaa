@@ -2071,29 +2071,69 @@ export const getUsersBySearch = async (term) => {
 export const getProvidersBySearch = async (term) => {
   try {
     const providersRef = collection(db, 'providers');
-    const searchLower = term.toLowerCase().trim();
-    const searchDigits = toSaudiLocalPhoneDigits(term);
+    const cleanTerm = String(term || '').trim();
+    const searchLower = cleanTerm.toLowerCase();
+    const rawDigits = cleanTerm.replace(/\D/g, '');
+    const searchDigits = toSaudiLocalPhoneDigits(cleanTerm);
+    const looksLikePhone = rawDigits.length >= 3 && rawDigits.length >= cleanTerm.replace(/[\s+()-]/g, '').length;
 
-    const q = query(providersRef, limit(100));
-    const querySnapshot = await getDocs(q);
+    const map = new Map();
+    const add = (docSnap) => {
+      const data = docSnap?.data?.();
+      if (!data || data.mergedInto) return;
+      map.set(docSnap.id, withNormalizedProviderWallet({ ...data, id: docSnap.id }));
+    };
 
-    const providers = [];
-    querySnapshot.forEach((doc) => {
-      const data = doc.data();
-      if (data?.mergedInto) return;
-      const phoneMatch = phonesMatchForSearch(data.phone, term);
-      const textMatch = data.firstName?.toLowerCase().includes(searchLower) ||
-        data.lastName?.toLowerCase().includes(searchLower) ||
-        data.name?.toLowerCase().includes(searchLower) ||
-        data.email?.toLowerCase().includes(searchLower) ||
-        // دعم البحث الجزئي بالأرقام الخام أيضاً
-        (searchDigits.length >= 3 && String(data.phone || '').replace(/\D/g, '').includes(String(term || '').replace(/\D/g, '')));
+    // الرقم المرجعي P10001
+    const byNumber = await findAccountIdsByNumber(cleanTerm).catch(() => []);
+    for (const id of byNumber) {
+      const snap = await getDoc(doc(db, 'providers', id)).catch(() => null);
+      if (snap?.exists()) add(snap);
+    }
 
-      if (phoneMatch || textMatch) {
-        providers.push({ ...data, id: doc.id });
+    // الجوال: مطابقة كاملة بكل الصيغ + بادئة أثناء الكتابة (لا يقيده حد الـ100)
+    if (looksLikePhone) {
+      const tasks = [];
+      if (searchDigits.length >= 9) {
+        const variants = [...new Set([`966${searchDigits}`, `0${searchDigits}`, `+966${searchDigits}`, searchDigits])];
+        tasks.push(getDocs(query(providersRef, where('phone', 'in', variants))).catch(() => null));
+        tasks.push(getDocs(query(providersRef, where('previousPhones', 'array-contains-any', variants))).catch(() => null));
       }
-    });
+      if (searchDigits) {
+        for (const prefix of [`966${searchDigits}`, `0${searchDigits}`, `+966${searchDigits}`]) {
+          tasks.push(getDocs(query(providersRef, orderBy('phone'), startAt(prefix), endAt(`${prefix}\uf8ff`), limit(10))).catch(() => null));
+        }
+      }
+      const snaps = await Promise.all(tasks);
+      snaps.forEach((snap) => snap && snap.forEach(add));
+    }
 
+    // الاسم/الإيميل — مسح محدود كما كان
+    if (!looksLikePhone || map.size === 0) {
+      const querySnapshot = await getDocs(query(providersRef, limit(500)));
+      querySnapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        if (data?.mergedInto) return;
+        const phoneMatch = phonesMatchForSearch(data.phone, cleanTerm);
+        const textMatch = searchLower.length >= 2 && (
+          data.firstName?.toLowerCase().includes(searchLower) ||
+          data.lastName?.toLowerCase().includes(searchLower) ||
+          data.name?.toLowerCase().includes(searchLower) ||
+          data.shopName?.toLowerCase().includes(searchLower) ||
+          data.email?.toLowerCase().includes(searchLower)
+        );
+        if (phoneMatch || textMatch) add(docSnap);
+      });
+    }
+
+    const target = `966${searchDigits}`;
+    const providers = Array.from(map.values()).sort((a, b) => {
+      const score = (p) => {
+        const ph = `966${toSaudiLocalPhoneDigits(p.phone)}`;
+        return ph === target ? 0 : ph.startsWith(target) ? 1 : 2;
+      };
+      return score(a) - score(b);
+    });
     return { success: true, providers };
   } catch (error) {
     console.error('Search providers error:', error);
@@ -2239,20 +2279,22 @@ export const createManualOrder = async (orderData) => {
       return next;
     });
 
+    const initialStatus = orderData.status === 'assigned' && orderData.providerId ? 'assigned' : 'searching';
     const newRequest = {
       ...orderData,
       orderNumber,
-      status: 'searching',
+      status: initialStatus,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-      source: 'admin_panel',
+      source: orderData.source || 'admin_panel',
       history: [
         {
           status: 'searching',
           timestamp: new Date().toISOString(),
           message: 'تم إنشاء الطلب يدوياً عن طريق الإدارة',
           updatedBy: 'admin'
-        }
+        },
+        ...(Array.isArray(orderData.history) ? orderData.history : []),
       ]
     };
 
@@ -2262,6 +2304,76 @@ export const createManualOrder = async (orderData) => {
     console.error('Create manual order error:', error);
     throw error;
   }
+};
+
+/**
+ * إنشاء طلب يدوي مسند مباشرة لمزود يختاره الأدمن (بلا بحث/رنين).
+ * الطلب يُنشأ بحالة assigned، المزود يُشغل (isBusy/activeRequestId)، ويصله إشعار عبر admin_notifications.
+ * إشعار العميل يرسله السيرفر في onRequestCreated عند `adminAssigned`.
+ */
+export const createAdminAssignedOrder = async (orderData, provider) => {
+  if (!provider?.id) throw new Error('اختر المزود أولاً');
+  const providerRef = doc(db, 'providers', provider.id);
+  const providerSnap = await getDoc(providerRef);
+  if (!providerSnap.exists()) throw new Error('المزود غير موجود');
+  const pData = providerSnap.data() || {};
+  const approval = pData.approvalStatus || pData.status;
+  if (approval !== 'approved') throw new Error('المزود غير معتمد — لا يمكن إسناد طلب له');
+  if (pData.isActive === false) throw new Error('حساب المزود موقوف (isActive=false)');
+
+  const providerName = [pData.firstName, pData.lastName].filter(Boolean).join(' ') || pData.name || provider.name || 'مزود';
+  const providerPhone = pData.phone || provider.phone || '';
+  const nowIso = new Date().toISOString();
+
+  const result = await createManualOrder({
+    ...orderData,
+    status: 'assigned',
+    providerId: provider.id,
+    providerName,
+    providerPhone,
+    assignedAt: serverTimestamp(),
+    adminAssigned: true,
+    adminAssignedAt: nowIso,
+    notifiedProviders: [provider.id],
+    history: [
+      {
+        status: 'assigned',
+        message: `تم إسناد الطلب من الإدارة إلى ${providerName}`,
+        timestamp: nowIso,
+        updatedBy: 'admin',
+        providerId: provider.id,
+        providerName,
+      },
+      {
+        status: 'payment_notice',
+        message: 'الدفع عند وصول الفزاع إلى موقعك',
+        timestamp: nowIso,
+        updatedBy: 'system',
+      },
+    ],
+  });
+
+  await updateDoc(providerRef, {
+    isBusy: true,
+    activeRequestId: result.id,
+    updatedAt: serverTimestamp(),
+  }).catch((e) => console.warn('set provider busy on admin assign:', e?.message));
+
+  await addDoc(collection(db, 'admin_notifications'), {
+    title: 'طلب جديد مُسند إليك من الإدارة',
+    message: `${orderData.serviceName || 'خدمة'} — ${orderData.location || ''}`.trim(),
+    target: 'provider_direct',
+    providerIds: [provider.id],
+    providerCities: [],
+    providerCityNames: [],
+    source: 'admin_assign',
+    requestId: result.id,
+    screen: 'Orders',
+    createdAt: serverTimestamp(),
+    type: 'admin_broadcast',
+  }).catch((e) => console.warn('admin assign notification failed:', e?.message));
+
+  return { ...result, providerName };
 };
 
 /**
