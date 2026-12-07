@@ -2282,8 +2282,8 @@ export const updateOrderDetails = async (orderId, updateData) => {
       }
       updatePayload.history = history;
 
-      // عند إلغاء/إكمال الطلب من الأدمن — تحرير انشغال المزود
-      if (fieldsToSave.status && TERMINAL_ORDER_STATUSES.includes(fieldsToSave.status)) {
+      // عند إلغاء/إكمال الطلب من الأدمن أو تعليقه لعدم الدفع — تحرير انشغال المزود
+      if (fieldsToSave.status && (TERMINAL_ORDER_STATUSES.includes(fieldsToSave.status) || fieldsToSave.status === 'pending_payment')) {
         const providerId = currentData.providerId;
         if (providerId) {
           await releaseProviderBusy(providerId).catch((e) =>
@@ -2430,6 +2430,7 @@ const ADMIN_CANCELABLE_STATUSES = [
   'in_progress',
   'pending_client_confirmation',
   'pending_review',
+  'pending_payment',
   'pending_legal_docs',
   'completed',
 ];

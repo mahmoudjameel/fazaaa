@@ -343,6 +343,7 @@ export const Orders = () => {
     price: '',
     location: '',
     cancelReason: '',
+    paymentHoldReason: '',
     status: ''
   });
   const [showEditServiceConfirm, setShowEditServiceConfirm] = useState(false);
@@ -1264,6 +1265,7 @@ export const Orders = () => {
       price: order.price || order.servicePrice || '',
       location: order.location || '',
       cancelReason: order.cancelReason || '',
+      paymentHoldReason: order.paymentHoldReason || '',
       status: order.status || ''
     });
     setShowEditServiceConfirm(false);
@@ -1323,6 +1325,17 @@ export const Orders = () => {
         location: editOrderData.location,
         cancelReason: editOrderData.cancelReason,
         status: editOrderData.status,
+        ...(editOrderData.status === 'pending_payment'
+          ? {
+              paymentHoldReason: (editOrderData.paymentHoldReason || '').trim() || null,
+              // ISO دائماً (لا serverTimestamp) حتى يبقى النوع موحداً مع history
+              paymentHoldAt: editingOrder.status === 'pending_payment' && typeof editingOrder.paymentHoldAt === 'string'
+                ? editingOrder.paymentHoldAt
+                : new Date().toISOString(),
+            }
+          : editingOrder.status === 'pending_payment'
+            ? { paymentHoldReason: null, paymentHoldAt: null, paymentHoldReleasedAt: new Date().toISOString() }
+            : {}),
         previousServiceName: oldName,
         previousServicePrice: oldPrice,
       });
@@ -1431,6 +1444,7 @@ export const Orders = () => {
       in_progress: { text: 'قيد التنفيذ', color: 'bg-orange-100 text-orange-700' },
       pending_client_confirmation: { text: 'بانتظار تأكيد العميل', color: 'bg-yellow-100 text-yellow-700' },
       pending_review: { text: 'قيد المراجعة', color: 'bg-amber-100 text-amber-700' },
+      pending_payment: { text: 'معلق لعدم الدفع', color: 'bg-rose-100 text-rose-700' },
       suspended: { text: 'معلق', color: 'bg-gray-100 text-gray-700' },
       completed: { text: 'مكتمل', color: 'bg-green-100 text-green-700' },
       pending_legal_docs: { text: 'بانتظار السند', color: 'bg-orange-100 text-orange-700' },
@@ -1475,6 +1489,7 @@ export const Orders = () => {
     'in_progress',
     'pending_client_confirmation',
     'pending_review',
+    'pending_payment',
     'pending_legal_docs',
   ];
 
@@ -1745,6 +1760,15 @@ export const Orders = () => {
             dot: 'bg-amber-500',
             active: 'bg-amber-500 border-amber-500 text-white',
             inactive: 'bg-white border-gray-200 hover:border-amber-300 text-gray-800',
+          },
+          {
+            key: 'pending_payment',
+            label: 'معلق لعدم الدفع',
+            icon: AlertTriangle,
+            value: requests.filter(o => o.status === 'pending_payment').length,
+            dot: 'bg-rose-500',
+            active: 'bg-rose-600 border-rose-600 text-white',
+            inactive: 'bg-white border-gray-200 hover:border-rose-300 text-gray-800',
           },
           {
             key: 'no_providers_timeout',
@@ -2183,6 +2207,7 @@ export const Orders = () => {
               <option value="active">قيد التنفيذ</option>
               <option value="pending_client_confirmation">بانتظار التأكيد</option>
               <option value="pending_review">قيد المراجعة</option>
+              <option value="pending_payment">معلق لعدم الدفع</option>
               <option value="completed">مكتملة</option>
               <option value="low_rating">تقييم ٣ نجوم أو أقل</option>
               <option value="cancelled">ملغاة (الكل)</option>
@@ -2375,6 +2400,7 @@ export const Orders = () => {
                 className={`bg-white rounded-2xl border-2 overflow-hidden transition-all hover:shadow-md ${
                   displayStatus === 'completed'       ? 'border-green-200' :
                   displayStatus === 'pending_review'  ? 'border-amber-300' :
+                  displayStatus === 'pending_payment' ? 'border-rose-300' :
                   displayStatus === 'timed_out'       ? 'border-purple-200' :
                   isActive                           ? 'border-teal-200'  :
                   displayStatus?.includes('canceled') ? 'border-red-200'   : 'border-gray-100'
@@ -2388,6 +2414,7 @@ export const Orders = () => {
                       isActive ? 'bg-teal-100' :
                       displayStatus === 'completed' ? 'bg-green-100' :
                       displayStatus === 'pending_review' ? 'bg-amber-100' :
+                      displayStatus === 'pending_payment' ? 'bg-rose-100' :
                       displayStatus === 'timed_out' ? 'bg-purple-100' :
                       displayStatus?.includes('canceled') ? 'bg-red-50' : 'bg-gray-100'
                     }`}>
@@ -2395,6 +2422,7 @@ export const Orders = () => {
                         isActive ? 'text-teal-600' :
                         displayStatus === 'completed' ? 'text-green-600' :
                         displayStatus === 'pending_review' ? 'text-amber-600' :
+                        displayStatus === 'pending_payment' ? 'text-rose-600' :
                         displayStatus === 'timed_out' ? 'text-purple-500' :
                         displayStatus?.includes('canceled') ? 'text-red-400' : 'text-gray-400'
                       } />
@@ -2898,7 +2926,7 @@ export const Orders = () => {
                     {getStatusBadge(resolveDisplayStatus(selectedRequest)).text}
                   </span>
 
-                  {['searching', 'assigned', 'en_route', 'arrived', 'in_progress', 'pending_client_confirmation', 'pending_review', 'pending_legal_docs', 'completed'].includes(selectedRequest.status) && (
+                  {['searching', 'assigned', 'en_route', 'arrived', 'in_progress', 'pending_client_confirmation', 'pending_review', 'pending_payment', 'pending_legal_docs', 'completed'].includes(selectedRequest.status) && (
                     <div className="mt-4 p-4 rounded-xl border border-rose-200 bg-rose-50">
                       <div className="flex items-start gap-3">
                         <AlertTriangle className="text-rose-600 flex-shrink-0 mt-0.5" size={18} />
@@ -3096,6 +3124,19 @@ export const Orders = () => {
                       </div>
                     );
                   })()}
+
+                  {/* معلق لعدم الدفع — ملاحظة الإدارة */}
+                  {selectedRequest.status === 'pending_payment' && (
+                    <div className="mt-3 p-4 bg-rose-50 border border-rose-200 rounded-xl shadow-sm">
+                      <div className="flex items-center gap-2 mb-2">
+                        <AlertTriangle className="w-5 h-5 text-rose-600 flex-shrink-0" />
+                        <h4 className="text-base font-bold text-rose-800">الطلب معلق لعدم الدفع</h4>
+                      </div>
+                      <p className="text-sm text-rose-700">
+                        {selectedRequest.paymentHoldReason || 'لم يسدد العميل قيمة الخدمة بعد. لا يستطيع طلب خدمة جديدة حتى يُغلق هذا الطلب (مكتمل أو ملغي).'}
+                      </p>
+                    </div>
+                  )}
 
                   {/* Completion Denial Reason - سبب رفض الانتهاء */}
                   {(selectedRequest.status === 'pending_review' && selectedRequest.pendingReviewReason) && (
@@ -4586,6 +4627,7 @@ export const Orders = () => {
                     <option value="in_progress">قيد التنفيذ</option>
                     <option value="pending_client_confirmation">بانتظار تأكيد العميل</option>
                     <option value="pending_review">قيد المراجعة</option>
+                    <option value="pending_payment">معلق لعدم الدفع</option>
                     <option value="completed">مكتمل</option>
                     <option value="canceled_by_client">ملغي من العميل</option>
                     <option value="canceled_by_provider">ملغي من المزود</option>
@@ -4593,6 +4635,19 @@ export const Orders = () => {
                     <option value="canceled_by_admin">ملغي من الإدارة</option>
                   </select>
                 </div>
+
+                {editOrderData.status === 'pending_payment' && (
+                  <div className="space-y-2 animate-fadeIn">
+                    <label className="block text-sm font-semibold text-rose-700">ملاحظة التعليق (اختياري)</label>
+                    <textarea
+                      placeholder="مثال: العميل لم يسدد 49 ر.س للمزود..."
+                      value={editOrderData.paymentHoldReason || ''}
+                      onChange={(e) => setEditOrderData({ ...editOrderData, paymentHoldReason: e.target.value })}
+                      className="w-full px-4 py-3 border-2 border-rose-100 rounded-xl focus:border-rose-400 outline-none transition-all h-20 resize-none"
+                    ></textarea>
+                    <p className="text-xs text-gray-500">يُحرَّر المزود فوراً، ويُمنع العميل من طلب خدمة جديدة حتى تُغيَّر الحالة إلى مكتمل أو ملغي.</p>
+                  </div>
+                )}
 
                 {editOrderData.status.includes('canceled') && (
                   <div className="space-y-2 animate-fadeIn">
