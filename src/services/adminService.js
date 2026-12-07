@@ -6,6 +6,8 @@ import {
   query,
   where,
   orderBy,
+  startAt,
+  endAt,
   limit,
   getDoc,
   deleteDoc,
@@ -1940,71 +1942,121 @@ export const findAccountIdsByNumber = async (term) => {
   return snaps.flatMap((snap) => (snap ? snap.docs.map((d) => d.id) : []));
 };
 
+/** 966XXXXXXXXX — صيغة التخزين في customers/providers */
+const toPhone966 = (phone) => {
+  const clean = String(phone || '').replace(/[^0-9]/g, '');
+  if (!clean) return '';
+  if (clean.startsWith('00966')) return clean.slice(2);
+  if (clean.startsWith('966')) return clean;
+  if (clean.startsWith('05') && clean.length === 10) return `966${clean.slice(1)}`;
+  if (clean.startsWith('5') && clean.length === 9) return `966${clean}`;
+  return clean;
+};
+
+/** بادئة الرقم أثناء الكتابة بكل صيغ التخزين المحتملة (966…, 05…, +966…) */
+const phonePrefixVariants = (digits) => {
+  let core = digits;
+  if (core.startsWith('00966')) core = core.slice(5);
+  else if (core.startsWith('966')) core = core.slice(3);
+  else if (core.startsWith('0')) core = core.slice(1);
+  if (!core) return [];
+  return [...new Set([`966${core}`, `0${core}`, `+966${core}`])];
+};
+
+const phoneRangeQueries = (colName, field, prefixes) =>
+  prefixes.map((p) =>
+    getDocs(query(collection(db, colName), orderBy(field), startAt(p), endAt(`${p}`), limit(10)))
+      .catch(() => null)
+  );
+
+/**
+ * البحث عن عملاء بالجوال (أي صيغة، وأثناء الكتابة) أو الاسم أو الرقم المرجعي C10001.
+ * الجوال يُستعلم مباشرة من Firestore (لا يقيده حد الـ500 للمسح بالاسم).
+ */
 export const getUsersBySearch = async (term) => {
   try {
-    const cleanTerm = term.trim();
+    const cleanTerm = String(term || '').trim();
     const searchLower = cleanTerm.toLowerCase();
-
-    // تطبيع رقم الجوال: يزيل المقدمة السعودية +966 / 966 / الصفر البادئ
-    const normalizePhone = (val) => {
-      let d = String(val || '').replace(/\D/g, '');
-      if (d.startsWith('966')) d = d.slice(3);
-      else if (d.startsWith('0')) d = d.slice(1);
-      return d;
-    };
-
-    const searchDigits = normalizePhone(cleanTerm);   // رقم بدون مقدمة
-    const rawDigits = cleanTerm.replace(/\D/g, '');   // الأرقام كما هي للمطابقة الجزئية
-
-    // نجلب 500 سجل من كل مجموعة لضمان تغطية قواعد البيانات الكبيرة
-    const [usersSnap, customersSnap] = await Promise.all([
-      getDocs(query(collection(db, 'users'), limit(500))),
-      getDocs(query(collection(db, 'customers'), limit(500)))
-    ]);
+    const rawDigits = cleanTerm.replace(/\D/g, '');
+    const looksLikePhone = rawDigits.length >= 3 && rawDigits.length >= cleanTerm.replace(/[\s+()-]/g, '').length;
 
     const resultsMap = new Map();
-
-    const processDoc = (doc) => {
-      const data = doc.data();
-
-      // مطابقة الجوال: نطبّع الرقم المخزّن ونقارن بكل الصيغ
-      const storedNorm = normalizePhone(data.phone || data.phoneNumber || '');
-      const storedRaw  = String(data.phone || data.phoneNumber || '').replace(/\D/g, '');
-      const phoneMatch = searchDigits.length >= 3 && (
-        storedNorm.includes(searchDigits) ||
-        storedNorm.startsWith(searchDigits) ||
-        (rawDigits.length >= 3 && storedRaw.includes(rawDigits))
-      );
-
-      // مطابقة النص: الاسم + الإيميل + displayName
-      const fullName = [data.firstName, data.lastName].filter(Boolean).join(' ').toLowerCase();
-      const textMatch =
-        data.name?.toLowerCase().includes(searchLower) ||
-        data.firstName?.toLowerCase().includes(searchLower) ||
-        data.lastName?.toLowerCase().includes(searchLower) ||
-        fullName.includes(searchLower) ||
-        data.email?.toLowerCase().includes(searchLower) ||
-        data.displayName?.toLowerCase().includes(searchLower);
-
-      if (phoneMatch || textMatch) {
-        resultsMap.set(doc.id, {
-          id: doc.id,
-          // توحيد حقل الاسم
-          name: data.name ||
-                [data.firstName, data.lastName].filter(Boolean).join(' ') ||
-                data.displayName ||
-                'مستخدم',
-          phone: data.phone || data.phoneNumber || '',
-          email: data.email || '',
-          ...data,
-        });
-      }
+    const addDoc_ = (docSnap) => {
+      const data = docSnap?.data?.();
+      if (!data || data.mergedInto) return;
+      resultsMap.set(docSnap.id, {
+        id: docSnap.id,
+        name: data.name ||
+              [data.firstName, data.lastName].filter(Boolean).join(' ') ||
+              data.displayName ||
+              'مستخدم',
+        phone: data.phone || data.phoneNumber || data.verifiedPhone || '',
+        email: data.email || '',
+        ...data,
+      });
     };
 
-    usersSnap.forEach(processDoc);
-    customersSnap.forEach(processDoc);
+    // 1) الرقم المرجعي C10001 / 10001
+    const byNumber = await findAccountIdsByNumber(cleanTerm).catch(() => []);
+    for (const id of byNumber) {
+      const snap = await getDoc(doc(db, 'customers', id)).catch(() => null);
+      if (snap?.exists()) addDoc_(snap);
+    }
 
-    return { success: true, users: Array.from(resultsMap.values()) };
+    // 2) الجوال — استعلامات مباشرة: مطابقة كاملة بكل الصيغ + بادئة أثناء الكتابة
+    if (looksLikePhone) {
+      const full = toPhone966(rawDigits);
+      const exactVariants = full.length === 12
+        ? [...new Set([full, `0${full.slice(3)}`, `+${full}`, cleanTerm])]
+        : [];
+      const prefixes = phonePrefixVariants(rawDigits);
+      const tasks = [];
+      for (const colName of ['customers', 'users']) {
+        if (exactVariants.length) {
+          for (const field of ['phone', 'phoneNumber', 'verifiedPhone']) {
+            tasks.push(getDocs(query(collection(db, colName), where(field, 'in', exactVariants.slice(0, 10)), limit(10))).catch(() => null));
+          }
+          tasks.push(getDocs(query(collection(db, colName), where('previousPhones', 'array-contains-any', exactVariants.slice(0, 10)), limit(10))).catch(() => null));
+        }
+        tasks.push(...phoneRangeQueries(colName, 'phone', prefixes));
+        if (colName === 'users') tasks.push(...phoneRangeQueries(colName, 'phoneNumber', prefixes));
+      }
+      const snaps = await Promise.all(tasks);
+      snaps.forEach((snap) => snap && snap.forEach(addDoc_));
+    }
+
+    // 3) الاسم/الإيميل — مسح محدود (وأيضاً احتياط للأرقام القديمة بصيغ غير متوقعة)
+    if (!looksLikePhone || resultsMap.size === 0) {
+      const [usersSnap, customersSnap] = await Promise.all([
+        getDocs(query(collection(db, 'users'), limit(500))).catch(() => null),
+        getDocs(query(collection(db, 'customers'), limit(500))).catch(() => null),
+      ]);
+      const searchDigits = rawDigits.replace(/^(00966|966|0)/, '');
+      const processDoc = (docSnap) => {
+        const data = docSnap.data();
+        const storedRaw = String(data.phone || data.phoneNumber || data.verifiedPhone || '').replace(/\D/g, '');
+        const phoneMatch = searchDigits.length >= 3 && storedRaw.includes(searchDigits);
+        const fullName = [data.firstName, data.lastName].filter(Boolean).join(' ').toLowerCase();
+        const textMatch = searchLower.length >= 2 && (
+          data.name?.toLowerCase().includes(searchLower) ||
+          fullName.includes(searchLower) ||
+          data.email?.toLowerCase().includes(searchLower) ||
+          data.displayName?.toLowerCase().includes(searchLower)
+        );
+        if (phoneMatch || textMatch) addDoc_(docSnap);
+      };
+      usersSnap?.forEach(processDoc);
+      customersSnap?.forEach(processDoc);
+    }
+
+    // الأقرب للرقم المكتوب أولاً
+    const users = Array.from(resultsMap.values()).sort((a, b) => {
+      const ap = toPhone966(a.phone), bp = toPhone966(b.phone);
+      const target = toPhone966(rawDigits);
+      const score = (p) => (p === target ? 0 : p.startsWith(target) ? 1 : 2);
+      return score(ap) - score(bp);
+    });
+    return { success: true, users };
   } catch (error) {
     console.error('Search users error:', error);
     throw error;
