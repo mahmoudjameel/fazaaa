@@ -54,6 +54,7 @@ import {
   banPhoneNumber,
   unbanPhoneNumber,
   isPhoneBlocked,
+  getPhoneBlock,
   phonesMatchForSearch,
 } from '../services/adminService';
 import ProviderProfileRequests from './ProviderProfileRequests';
@@ -131,6 +132,66 @@ const formatTopupWhen = (value) => {
     minute: '2-digit',
   });
 };
+
+/** أسباب الحظر والإيقاف المحفوظة — تبقى ظاهرة بعد الإجراء ليعرف الأدمن السبب لاحقاً */
+const ProviderBlockReasons = ({ provider, phoneBanned, phoneBlock }) => {
+  const suspension = provider?.suspension || null;
+  const history = Array.isArray(provider?.suspensionHistory) ? provider.suspensionHistory : [];
+  const pastSuspensions = history
+    .filter((h) => !suspension || h.suspendedAt !== suspension.suspendedAt)
+    .sort((a, b) => Date.parse(b.suspendedAt || 0) - Date.parse(a.suspendedAt || 0));
+  const banReason = phoneBlock?.reason || provider?.bannedReason || null;
+  const banWhen = phoneBlock?.createdAtIso || phoneBlock?.createdAt || provider?.bannedAt || null;
+  const banBy = phoneBlock?.bannedByName || phoneBlock?.bannedBy || null;
+  const isSuspended = (provider?.approvalStatus || provider?.status) === 'suspended';
+
+  if (!phoneBanned && !isSuspended && !pastSuspensions.length && !banReason) return null;
+
+  return (
+    <div className="space-y-2">
+      {phoneBanned && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
+          <p className="font-bold text-amber-800">الرقم محظور</p>
+          <p className="text-gray-800 mt-1 whitespace-pre-wrap">السبب: {banReason || 'لم يُكتب سبب'}</p>
+          <p className="text-xs text-gray-500 mt-1">
+            {[banWhen && formatTopupWhen(banWhen), banBy && `بواسطة ${banBy}`].filter(Boolean).join(' · ') || '—'}
+          </p>
+        </div>
+      )}
+      {isSuspended && suspension && (
+        <div className="rounded-lg border border-orange-200 bg-orange-50 p-3 text-sm">
+          <p className="font-bold text-orange-800">موقوف حالياً</p>
+          <p className="text-gray-800 mt-1 whitespace-pre-wrap">السبب: {suspension.reason || 'لم يُكتب سبب'}</p>
+          <p className="text-xs text-gray-500 mt-1">
+            {[
+              suspension.suspendedAt && `من ${formatTopupWhen(suspension.suspendedAt)}`,
+              suspension.until ? `حتى ${formatTopupWhen(suspension.until)}` : 'حتى الرفع اليدوي',
+              suspension.byEmail && `بواسطة ${suspension.byEmail}`,
+            ].filter(Boolean).join(' · ')}
+          </p>
+        </div>
+      )}
+      {pastSuspensions.length > 0 && (
+        <details className="rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm">
+          <summary className="cursor-pointer font-semibold text-gray-700">
+            إيقافات سابقة ({pastSuspensions.length})
+          </summary>
+          <ul className="mt-2 space-y-2">
+            {pastSuspensions.map((h, i) => (
+              <li key={`${h.suspendedAt || i}`} className="border-t border-gray-200 pt-2">
+                <p className="text-gray-800 whitespace-pre-wrap">السبب: {h.reason || 'لم يُكتب سبب'}</p>
+                <p className="text-xs text-gray-500">
+                  {[h.suspendedAt && formatTopupWhen(h.suspendedAt), h.byEmail && `بواسطة ${h.byEmail}`].filter(Boolean).join(' · ')}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+};
+
 
 
 const MONTHLY_RANK_DAYS = 30;
@@ -293,6 +354,7 @@ export const Providers = () => {
   const [deletingProvider, setDeletingProvider] = useState(false);
   const [providerPhoneBanned, setProviderPhoneBanned] = useState(false);
   const [banningProviderPhone, setBanningProviderPhone] = useState(false);
+  const [providerPhoneBlock, setProviderPhoneBlock] = useState(null);
   const [providerBlocks, setProviderBlocks] = useState([]);
   const [loadingProviderBlocks, setLoadingProviderBlocks] = useState(false);
   const [unblockingBlockKey, setUnblockingBlockKey] = useState(null);
@@ -672,13 +734,20 @@ export const Providers = () => {
     const checkBan = async () => {
       if (!selectedProvider?.phone) {
         setProviderPhoneBanned(false);
+        setProviderPhoneBlock(null);
         return;
       }
       try {
-        const banned = await isPhoneBlocked(selectedProvider.phone);
-        if (!cancelled) setProviderPhoneBanned(banned || !!selectedProvider.isBanned);
+        const block = await getPhoneBlock(selectedProvider.phone);
+        if (!cancelled) {
+          setProviderPhoneBlock(block);
+          setProviderPhoneBanned(!!block || !!selectedProvider.isBanned);
+        }
       } catch (_) {
-        if (!cancelled) setProviderPhoneBanned(!!selectedProvider.isBanned);
+        if (!cancelled) {
+          setProviderPhoneBlock(null);
+          setProviderPhoneBanned(!!selectedProvider.isBanned);
+        }
       }
     };
     checkBan();
@@ -708,6 +777,12 @@ export const Providers = () => {
         bannedByName: localStorage.getItem('admin_name') || null,
       });
       setProviderPhoneBanned(true);
+      setProviderPhoneBlock({
+        reason: String(reason || '').trim() || null,
+        createdAtIso: new Date().toISOString(),
+        bannedByName: localStorage.getItem('admin_name') || null,
+        bannedBy: localStorage.getItem('admin_email') || null,
+      });
       setSelectedProvider((prev) => (prev ? { ...prev, isBanned: true, isOnline: false, isActive: false } : prev));
       alert('تم حظر الرقم بنجاح');
     } catch (error) {
@@ -724,7 +799,8 @@ export const Providers = () => {
     try {
       await unbanPhoneNumber(selectedProvider.phone);
       setProviderPhoneBanned(false);
-      setSelectedProvider((prev) => (prev ? { ...prev, isBanned: false, isActive: true } : prev));
+      setProviderPhoneBlock(null);
+      setSelectedProvider((prev) => (prev ? { ...prev, isBanned: false, bannedReason: null, isActive: true } : prev));
       alert('تم إلغاء الحظر');
     } catch (error) {
       alert(error?.message || 'فشل إلغاء الحظر');
@@ -3623,6 +3699,11 @@ export const Providers = () => {
                         <p className="text-xs text-gray-500">
                           حظر الرقم يمنع التسجيل والدخول من تطبيق المزود أو العميل بنفس الجوال.
                         </p>
+                        <ProviderBlockReasons
+                          provider={selectedProvider}
+                          phoneBanned={providerPhoneBanned}
+                          phoneBlock={providerPhoneBlock}
+                        />
                         {providerPhoneBanned ? (
                           <button
                             type="button"

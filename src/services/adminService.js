@@ -3621,6 +3621,14 @@ export const isPhoneBlocked = async (phone) => {
   return snap.exists();
 };
 
+/** مستند الحظر (السبب، من حظر، متى) أو null — لعرض السبب لاحقاً في تفاصيل المزود */
+export const getPhoneBlock = async (phone) => {
+  const key = normalizeBanPhone966(phone);
+  if (!key) return null;
+  const snap = await getDoc(doc(db, 'blocked_phones', key));
+  return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+};
+
 /**
  * حظر رقم — يمنع التسجيل/الدخول من تطبيق العميل والمزود
  * @param {{ phone, reason?, accountKind?, relatedUserId?, relatedUserName?, bannedBy?, bannedByName? }} payload
