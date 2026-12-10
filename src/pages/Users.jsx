@@ -1,7 +1,7 @@
 import { ExportButtons } from '../components/ExportButtons';
 import { formatPhoneForExport } from '../utils/exportTable';
 import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Search, Users as UsersIcon, Mail, Phone, Calendar, MapPin, Filter, Loader2, Package, Clock, AlertCircle, XCircle, Plus, ShieldBan, ShieldOff, Trash2, Award, UserX, ArrowUpDown } from 'lucide-react';
 import { collection, getDocs, query, orderBy, where, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { createUserWithEmailAndPassword } from 'firebase/auth';
@@ -119,6 +119,24 @@ export const Users = () => {
       fetchUsers();
     }
   }, []);
+
+  // ?highlight=<id> يفتح ملف العميل (من صفحة حظر الأرقام)، و?search=<جوال> يملأ البحث
+  const location = useLocation();
+  const appliedHighlightRef = useRef(null);
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const searchQ = params.get('search');
+    if (searchQ) setSearchTerm(searchQ);
+  }, [location.search]);
+  useEffect(() => {
+    const highlightId = new URLSearchParams(location.search).get('highlight');
+    if (!highlightId || usersList.length === 0 || appliedHighlightRef.current === highlightId) return;
+    const user = usersList.find((u) => u.id === highlightId);
+    if (user) {
+      appliedHighlightRef.current = highlightId;
+      setSelectedUser(user);
+    }
+  }, [usersList, location.search]);
 
   useEffect(() => {
     filterUsers();

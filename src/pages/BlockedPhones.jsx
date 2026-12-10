@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Ban, Loader2, Phone, Plus, RefreshCw, Search, ShieldOff, User, Wrench } from 'lucide-react';
 import { format } from 'date-fns';
 import { ar } from 'date-fns/locale';
@@ -14,6 +15,17 @@ const KIND_LABEL = {
   customer: 'عميل',
   provider: 'مزود',
   all: 'عام',
+};
+
+/** رابط ملف الحساب المحظور: بالمعرّف إن وُجد، وإلا بحث بالجوال */
+const accountLink = (block) => {
+  const base = block.accountKind === 'customer' ? '/admin/users' : '/admin/providers';
+  if (block.accountKind !== 'customer' && block.accountKind !== 'provider') {
+    return `/admin/providers?search=${encodeURIComponent(block.phone || '')}`;
+  }
+  return block.relatedUserId
+    ? `${base}?highlight=${encodeURIComponent(block.relatedUserId)}`
+    : `${base}?search=${encodeURIComponent(block.phone || '')}`;
 };
 
 const toDate = (val) => {
@@ -258,7 +270,13 @@ export default function BlockedPhones() {
                         </span>
                       </td>
                       <td className="px-4 py-3 text-gray-700">
-                        {block.relatedUserName || '—'}
+                        <Link
+                          to={accountLink(block)}
+                          className="font-semibold text-teal-700 hover:text-teal-900 hover:underline"
+                          title="فتح ملف الحساب"
+                        >
+                          {block.relatedUserName || 'فتح الملف'}
+                        </Link>
                         {block.relatedUserId && (
                           <div className="text-[10px] font-mono text-gray-400 truncate max-w-[140px]" dir="ltr">
                             {block.relatedUserId}
