@@ -40,6 +40,7 @@ export default function BlockedPhones() {
   const [blocks, setBlocks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [kindFilter, setKindFilter] = useState('all');
   const [phoneInput, setPhoneInput] = useState('');
   const [reasonInput, setReasonInput] = useState('');
   const [kindInput, setKindInput] = useState('all');
@@ -67,8 +68,11 @@ export default function BlockedPhones() {
 
   const filtered = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
-    if (!term) return blocks;
-    return blocks.filter((b) => {
+    // 'general' = حظر عام (بلا نوع أو all)
+    const kindOf = (b) => (b.accountKind === 'provider' || b.accountKind === 'customer' ? b.accountKind : 'general');
+    const byKind = kindFilter === 'all' ? blocks : blocks.filter((b) => kindOf(b) === kindFilter);
+    if (!term) return byKind;
+    return byKind.filter((b) => {
       const hay = [
         b.phone,
         b.phoneDisplay,
@@ -83,7 +87,24 @@ export default function BlockedPhones() {
         .toLowerCase();
       return hay.includes(term) || String(b.phone || '').includes(term.replace(/\D/g, ''));
     });
-  }, [blocks, searchTerm]);
+  }, [blocks, searchTerm, kindFilter]);
+
+  const kindCounts = useMemo(() => {
+    const counts = { all: blocks.length, provider: 0, customer: 0, general: 0 };
+    blocks.forEach((b) => {
+      if (b.accountKind === 'provider') counts.provider += 1;
+      else if (b.accountKind === 'customer') counts.customer += 1;
+      else counts.general += 1;
+    });
+    return counts;
+  }, [blocks]);
+
+  const kindTabs = [
+    { key: 'all', label: 'الكل', count: kindCounts.all },
+    { key: 'provider', label: 'مزودون', count: kindCounts.provider, Icon: Wrench },
+    { key: 'customer', label: 'عملاء', count: kindCounts.customer, Icon: User },
+    ...(kindCounts.general ? [{ key: 'general', label: 'عام', count: kindCounts.general }] : []),
+  ];
 
   const handleBan = async (e) => {
     e.preventDefault();
@@ -219,6 +240,29 @@ export default function BlockedPhones() {
               placeholder="بحث بالرقم أو السبب أو الاسم…"
               className="w-full pr-10 pl-3 py-2.5 rounded-xl border border-gray-200 bg-gray-50 focus:bg-white outline-none text-sm"
             />
+          </div>
+          <div className="flex flex-wrap gap-2" role="tablist" aria-label="نوع الحساب">
+            {kindTabs.map(({ key, label, count, Icon }) => {
+              const active = kindFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setKindFilter(key)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-semibold border transition-colors ${
+                    active
+                      ? 'bg-teal-600 text-white border-teal-600'
+                      : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  {Icon && <Icon className="w-3.5 h-3.5" />}
+                  {label}
+                  <span className={`text-xs ${active ? 'text-teal-100' : 'text-gray-400'}`}>{count}</span>
+                </button>
+              );
+            })}
           </div>
           <span className="text-xs font-semibold text-gray-500 bg-gray-50 px-3 py-1.5 rounded-full border border-gray-100">
             {filtered.length} محظور

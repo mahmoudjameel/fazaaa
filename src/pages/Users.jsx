@@ -18,7 +18,7 @@ import {
   getCustomerRequestsSummary,
   banPhoneNumber,
   unbanPhoneNumber,
-  isPhoneBlocked,
+  getPhoneBlock,
 } from '../services/adminService';
 import SAUDI_CITIES_FALLBACK from '../services/cities.json';
 import { canonicalCityName } from '../utils/cityLabel';
@@ -68,6 +68,17 @@ const USERS_CACHE_TTL_MS = 5 * 60 * 1000;
 // جلب كل الطلبات مكلف؛ نحتفظ بالنتيجة أثناء التنقل بين صفحات اللوحة
 let usersCache = null;
 
+/** تاريخ الحظر بصيغة مقروءة (Timestamp أو ISO) */
+const formatBanWhen = (value) => {
+  const ms = typeof value?.toMillis === 'function'
+    ? value.toMillis()
+    : (typeof value?.seconds === 'number' ? value.seconds * 1000 : Date.parse(value));
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms).toLocaleString('ar-SA-u-ca-gregory', {
+    day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  });
+};
+
 export const Users = () => {
   const [usersList, setUsersList] = useState(() => usersCache?.usersList || []);
   const [filteredUsers, setFilteredUsers] = useState(() => usersCache?.usersList || []);
@@ -87,6 +98,7 @@ export const Users = () => {
   const [selectedUser, setSelectedUser] = useState(null);
   const [userOrders, setUserOrders] = useState([]);
   const [userPhoneBanned, setUserPhoneBanned] = useState(false);
+  const [userPhoneBlock, setUserPhoneBlock] = useState(null);
   const [banningUserPhone, setBanningUserPhone] = useState(false);
   const [loadingOrders, setLoadingOrders] = useState(false);
   const [isAddUserModalOpen, setIsAddUserModalOpen] = useState(false);
@@ -208,13 +220,20 @@ export const Users = () => {
     const checkBan = async () => {
       if (!selectedUser?.phone) {
         setUserPhoneBanned(false);
+        setUserPhoneBlock(null);
         return;
       }
       try {
-        const banned = await isPhoneBlocked(selectedUser.phone);
-        if (!cancelled) setUserPhoneBanned(banned || !!selectedUser.isBanned);
+        const block = await getPhoneBlock(selectedUser.phone);
+        if (!cancelled) {
+          setUserPhoneBlock(block);
+          setUserPhoneBanned(!!block || !!selectedUser.isBanned);
+        }
       } catch (_) {
-        if (!cancelled) setUserPhoneBanned(!!selectedUser.isBanned);
+        if (!cancelled) {
+          setUserPhoneBlock(null);
+          setUserPhoneBanned(!!selectedUser.isBanned);
+        }
       }
     };
     checkBan();
@@ -480,6 +499,12 @@ export const Users = () => {
         bannedByName: localStorage.getItem('admin_name') || null,
       });
       setUserPhoneBanned(true);
+      setUserPhoneBlock({
+        reason: String(reason || '').trim() || null,
+        createdAtIso: new Date().toISOString(),
+        bannedByName: localStorage.getItem('admin_name') || null,
+        bannedBy: localStorage.getItem('admin_email') || null,
+      });
       markUserBanned(selectedUser.id, true);
       setSelectedUser((prev) => (prev ? { ...prev, isBanned: true } : prev));
       alert('تم حظر الرقم بنجاح');
@@ -497,6 +522,7 @@ export const Users = () => {
     try {
       await unbanPhoneNumber(selectedUser.phone);
       setUserPhoneBanned(false);
+      setUserPhoneBlock(null);
       markUserBanned(selectedUser.id, false);
       setSelectedUser((prev) => (prev ? { ...prev, isBanned: false } : prev));
       alert('تم إلغاء الحظر');
@@ -1257,6 +1283,20 @@ export const Users = () => {
                   <p className="text-xs text-gray-500">
                     حظر الرقم يمنع التسجيل والدخول من تطبيق العميل أو المزود بنفس الجوال.
                   </p>
+                  {userPhoneBanned && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
+                      <p className="font-bold text-amber-800">الرقم محظور</p>
+                      <p className="text-gray-800 mt-1 whitespace-pre-wrap">
+                        السبب: {userPhoneBlock?.reason || selectedUser.bannedReason || 'لم يُكتب سبب'}
+                      </p>
+                      <p className="text-xs text-gray-500 mt-1">
+                        {[
+                          formatBanWhen(userPhoneBlock?.createdAtIso || userPhoneBlock?.createdAt || selectedUser.bannedAt),
+                          (userPhoneBlock?.bannedByName || userPhoneBlock?.bannedBy) && `بواسطة ${userPhoneBlock.bannedByName || userPhoneBlock.bannedBy}`,
+                        ].filter(Boolean).join(' · ') || '—'}
+                      </p>
+                    </div>
+                  )}
                   {userPhoneBanned ? (
                     <button
                       type="button"
