@@ -7,6 +7,7 @@ import { isNetworkTimeoutRequest } from './noCoverage';
 export const LOSS_REASONS = {
   no_providers: 'لا مزودين في المنطقة',
   idle: 'مزودون خاملون',
+  app_gone: 'لم يفتحوا التطبيق منذ أكثر من شهر',
   low_balance: 'نقص رصيد',
   unavailable: 'أوقفوا أنفسهم',
   busy: 'مشغولون بطلبات',
@@ -30,6 +31,17 @@ export const AUDIT_STATUS_LABELS = {
   rejected_before: 'رفض سابقاً',
 };
 
+/** بعد هذا العمر لا تصلهم حتى الموجة الأخيرة (lastResortWave.maxLocationAgeDays) — غالباً حذفوا التطبيق */
+export const APP_GONE_AFTER_MIN = 30 * 24 * 60;
+
+const isAppGone = (provider) => provider?.status === 'stale_location'
+  && Number(provider?.locationAgeMin) > APP_GONE_AFTER_MIN;
+
+/** حالة المزود في جدول التشخيص: «موقع قديم» تُفصل عمّن لم يفتح التطبيق منذ أكثر من شهر */
+export const auditStatusLabel = (provider) => (isAppGone(provider)
+  ? 'لم يفتح التطبيق منذ أكثر من شهر'
+  : (AUDIT_STATUS_LABELS[provider?.status] || provider?.status));
+
 const BLOCKER_TO_REASON = {
   idle: 'idle',
   stale_location: 'idle',
@@ -50,12 +62,21 @@ export const isLostRequest = (order) => {
   return String(order?.status || '').startsWith('canceled_by_client') && !wasAccepted(order);
 };
 
-const largestBlocker = (summary) => {
+const largestBlocker = (audit) => {
   const totals = {};
-  Object.entries(summary || {}).forEach(([status, count]) => {
+  Object.entries(audit?.summary || {}).forEach(([status, count]) => {
     const reason = BLOCKER_TO_REASON[status];
     if (reason) totals[reason] = (totals[reason] || 0) + count;
   });
+  // الملخص لا يحمل عمر الموقع؛ قائمة المزودين تحمله (حتى 40)، فمن تجاوز شهراً يُنقل من «خامل»
+  const staleCount = audit?.summary?.stale_location || 0;
+  const goneListed = (audit?.providers || []).filter((p) => p?.inSearchRange !== false && isAppGone(p)).length;
+  const gone = Math.min(staleCount, goneListed);
+  if (gone > 0) {
+    totals.idle -= gone;
+    if (totals.idle <= 0) delete totals.idle;
+    totals.app_gone = gone;
+  }
   return Object.entries(totals).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
 };
 
@@ -72,7 +93,7 @@ export const diagnoseLostRequest = (order, audit) => {
   if (audit.nearbyCount === 0) return { reason: 'no_providers', approximate: false };
   const eligible = (audit.summary?.eligible_fresh || 0) + (audit.summary?.eligible_backup || 0);
   if (eligible > 0) return { reason: 'dispatch_gap', approximate: false };
-  return { reason: largestBlocker(audit.summary) || 'no_providers', approximate: false };
+  return { reason: largestBlocker(audit) || 'no_providers', approximate: false };
 };
 
 export const CANCEL_PARTIES = {

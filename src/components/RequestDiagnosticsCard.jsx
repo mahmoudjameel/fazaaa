@@ -4,9 +4,9 @@ import { ClipboardList, Loader2 } from 'lucide-react';
 import { format } from 'date-fns';
 import { getRequestDispatchDetails, setCancelResponsibility } from '../services/adminService';
 import {
-  AUDIT_STATUS_LABELS,
   CANCEL_PARTIES,
   LOSS_REASONS,
+  auditStatusLabel,
   diagnoseLostRequest,
   isLostRequest,
   resolveCancelActor,
@@ -133,7 +133,7 @@ const DispatchLog = ({ order }) => {
                         <Link to={`/admin/providers?highlight=${encodeURIComponent(p.id)}`} className="text-teal-700 font-bold" dir="ltr">…{p.id.slice(-6)}</Link>
                       </td>
                       <td className="py-1.5 px-2 whitespace-nowrap">{p.km} كم</td>
-                      <td className="py-1.5 px-2 whitespace-nowrap font-semibold text-gray-800">{p.inSearchRange === false ? 'خارج نطاق البحث' : (AUDIT_STATUS_LABELS[p.status] || p.status)}</td>
+                      <td className="py-1.5 px-2 whitespace-nowrap font-semibold text-gray-800">{p.inSearchRange === false ? 'خارج نطاق البحث' : auditStatusLabel(p)}</td>
                       <td className="py-1.5 px-2">{p.balance}</td>
                       <td className="py-1.5 px-2 whitespace-nowrap">{p.locationAgeMin == null ? '—' : `${p.locationAgeMin} د`}</td>
                       <td className="py-1.5 px-2 whitespace-nowrap">{providerResult(p, order, notifiedIds)}</td>
