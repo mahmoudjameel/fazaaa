@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { collection, deleteDoc, doc, getDocs, limit, orderBy, query } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDocs, limit, query, where } from 'firebase/firestore';
 import { format } from 'date-fns';
 import { ar } from 'date-fns/locale';
 import { Bug, ChevronDown, Loader2, RefreshCw, Smartphone, Trash2 } from 'lucide-react';
@@ -9,7 +9,11 @@ import { db } from '../services/firebase';
 /**
  * أعطال تطبيق المزود (providers-app/src/services/crashReporter.js → app_error_logs).
  * مجمّعة بالرسالة: أكثر عطل تكراراً أولاً، وكل حالة بجهازها ونسختها وآخر خطواتها.
+ *
+ * «الإغلاق المفاجئ» (unexpected_exit) مخفي منذ 2026-12-22 بطلب المالك: نصفه إعادة تشغيل التحديث
+ * والباقي بلا سبب قابل للتتبع من JS — مصدره الصحيح Play Console / App Store Connect.
  */
+const SHOWN_TYPES = ['js_fatal', 'js_error'];
 const TYPE_LABEL = {
   js_fatal: { text: 'إغلاق بسبب خطأ', cls: 'bg-red-100 text-red-700' },
   js_error: { text: 'خطأ', cls: 'bg-amber-100 text-amber-800' },
@@ -87,8 +91,10 @@ export default function AppErrors() {
     setLoading(true);
     setError('');
     try {
-      const snap = await getDocs(query(collection(db, 'app_error_logs'), orderBy('createdAt', 'desc'), limit(300)));
-      setLogs(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      // بلا orderBy حتى لا يلزم فهرس مركّب — الترتيب في المتصفح
+      const snap = await getDocs(query(collection(db, 'app_error_logs'), where('type', 'in', SHOWN_TYPES), limit(500)));
+      const toMs = (l) => l.createdAt?.toMillis?.() ?? l.occurredAtMs ?? 0;
+      setLogs(snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => toMs(b) - toMs(a)));
     } catch (e) {
       setError(e?.message || 'تعذر التحميل');
     } finally {
@@ -123,7 +129,7 @@ export default function AppErrors() {
             أعطال تطبيق المزود
           </h1>
           <p className="text-sm text-gray-500 mt-1 max-w-2xl">
-            كل خطأ أو إغلاق مفاجئ مع الجهاز والنسخة وآخر خطوات المزود قبله. الإغلاق المفاجئ يُرسل عند فتح التطبيق مرة ثانية.
+            أخطاء التطبيق الفعلية مع الجهاز والنسخة وآخر خطوات المزود قبلها.
           </p>
         </div>
         <button
@@ -138,7 +144,7 @@ export default function AppErrors() {
       </div>
 
       <div className="flex flex-wrap gap-2">
-        {[['all', 'الكل'], ['js_fatal', 'إغلاق بسبب خطأ'], ['unexpected_exit', 'إغلاق مفاجئ'], ['js_error', 'أخطاء']].map(([key, label]) => (
+        {[['all', 'الكل'], ['js_fatal', 'إغلاق بسبب خطأ'], ['js_error', 'أخطاء']].map(([key, label]) => (
           <button
             key={key}
             type="button"
